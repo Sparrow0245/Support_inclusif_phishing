@@ -1,1 +1,46 @@
-
+/* Infrastructure de la campagne : navigateur, aides, enregistrement des tests. Hors site. */
+const fs = require('fs');
+const OUT = __dirname;
+const path = require('path'); const { pathToFileURL } = require('url'); const SITE = process.env.SITE || path.join(__dirname, '..', 'public'); const URL0 = pathToFileURL(path.join(SITE, 'index.html')).href;
+const wait = (ms = 60) => new Promise(r => setTimeout(r, ms));
+const H = { tests: [], glob: { errors: [], consoleMsgs: [], badRequests: [], requests: 0 }, cur: '', wait, URL0, SITE, OUT, browser: null, DATA: null };
+H.reg = (id, area, title, prereq, steps, expected, run) => { const t = { id, area, title, prereq, steps, expected, run }; H.tests.push(t); return t; };
+H.R = () => { const parts = []; let ok = true; return { c(label, cond, val) { if (!cond) ok = false; parts.push((cond ? '✓ ' : '✗ ') + label + (val !== undefined ? ' = ' + String(val).replace(/\s+/g, ' ').slice(0, 95) : '')); return cond; }, done(proof) { return { ok, obs: parts.join(' ; '), proof }; } }; };
+H.hook = (p, o = {}) => { p.__dialogs = [];
+  p.on('pageerror', e => { if (!o.expectErrors) H.glob.errors.push(H.cur + ' : ' + e.message.slice(0, 120)); });
+  p.on('console', m => { if (p.__quiet && /XMLHttpRequest|ERR_FAILED/.test(m.text())) return; /* axe relit les feuilles de style par XHR, refusé sur file:// : filtré uniquement pendant l’exécution d’axe */ if (!o.expectErrors && ['error', 'warning'].includes(m.type())) H.glob.consoleMsgs.push(H.cur + ' : ' + m.text().slice(0, 120)); });
+  p.on('request', r => { const u = r.url(); H.glob.requests++; if (!o.allowExternal && !/^(file:|data:|about:|blob:)/.test(u)) H.glob.badRequests.push(H.cur + ' : ' + u.slice(0, 100)); });
+  p.on('dialog', async d => { p.__dialogs.push(d.type() + ':' + d.message().slice(0, 60)); if (o.accept && d.type() === 'confirm') await d.accept(); else await d.dismiss(); }); };
+H.open = async (hash, o = {}) => { const c = await H.browser.createBrowserContext(); const p = await c.newPage(); p.__c = c; const raw = p.close.bind(p); p.close = async () => { try { await raw(); } catch (e) {} try { await c.close(); } catch (e) {} };
+  await p.setViewport({ width: o.w || 1280, height: o.h || 900, deviceScaleFactor: o.dsf || 1, isMobile: !!o.mobile, hasTouch: !!o.mobile }); if (o.bypass) await p.setBypassCSP(true); H.hook(p, o); if (o.init) await p.evaluateOnNewDocument(o.init);
+  const base = o.base || URL0; await p.goto(base); await wait(40); if (o.seed !== undefined) { await p.evaluate(v => localStorage.setItem('pdp:save', v), o.seed); await p.goto('about:blank'); } /* la sauvegarde de départ est posée avant un chargement complet de la page cible */
+  await p.goto(base + (hash || '')); await wait(90); return p; };
+H.again = async (p, o = {}) => { const q = await p.__c.newPage(); q.__c = p.__c; await q.setViewport({ width: o.w || 1280, height: o.h || 900 }); if (o.bypass) await q.setBypassCSP(true); H.hook(q, o); if (o.init) await q.evaluateOnNewDocument(o.init); return q; };
+H.txt = p => p.evaluate(() => document.querySelector('main').innerText);
+H.norm = s => String(s).replace(/\s+/g, ' ').trim();
+H.banner = p => p.evaluate(() => (document.getElementById('storage-status') || { innerText: '' }).innerText.trim());
+H.fb = p => p.evaluate(() => { const f = document.querySelector('.feedback'); return f ? f.innerText : ''; });
+H.click = (p, label) => p.evaluate(l => { const x = [...document.querySelectorAll('button, a')].find(y => y.textContent.trim() === l && y.offsetParent !== null); if (x) { x.click(); return true; } return false; }, label);
+H.has = (p, label) => p.evaluate(l => [...document.querySelectorAll('button, a')].some(y => y.textContent.trim() === l && y.offsetParent !== null), label);
+H.href = (p, label) => p.evaluate(l => { const x = [...document.querySelectorAll('main a')].find(y => y.textContent.trim() === l); return x ? x.getAttribute('href') : null; }, label);
+H.hash = p => p.evaluate(() => location.hash);
+H.h1 = p => p.evaluate(() => { const h = document.querySelector('h1'); return h ? h.textContent : null; });
+H.active = p => p.evaluate(() => { const a = document.activeElement; return a ? a.tagName.toLowerCase() + (a.id ? '#' + a.id : '') + '|' + (a.textContent || '').trim().slice(0, 30) : 'none'; });
+H.store = p => p.evaluate(() => { try { return localStorage.getItem('pdp:save'); } catch (e) { return 'ERR'; } });
+H.sj = async p => { const s = await H.store(p); return s && s !== 'ERR' ? JSON.parse(s) : null; };
+H.cont = p => p.evaluate(() => [...document.querySelectorAll('.feedback a.btn')].map(a => a.textContent.trim() + '→' + a.getAttribute('href')));
+H.hasCont = p => p.evaluate(() => [...document.querySelectorAll('main a.btn')].some(x => ['Continuer', 'Leçon suivante', 'Retour à la leçon'].includes(x.textContent.trim()) && x.offsetParent));
+H.allDisabled = p => p.evaluate(() => [...document.querySelectorAll('main input, main select')].every(e => e.matches(':disabled')));
+H.noneDisabled = p => p.evaluate(() => [...document.querySelectorAll('main input, main select')].every(e => !e.matches(':disabled')));
+H.shot = async (p, name) => { await p.screenshot({ path: `${OUT}/preuves/${name}.png`, fullPage: true }); return `preuves/${name}.png`; };
+H.pick = async (p, slot, value) => { if (slot.type === 'radio') await p.evaluate(id => document.getElementById(id).click(), `g-${slot.id}-${value}`); else if (slot.type === 'checkbox') { for (const o of slot.options) { const want = [].concat(value).includes(o.id); await p.evaluate((id, w) => { const i = document.getElementById(id); if (i.checked !== w) i.click(); }, `g-${slot.id}-${o.id}`, want); } } else await p.select(`#g-${slot.partId}-${slot.id}`, value); };
+H.wrongOf = s => { const ans = [].concat(s.answer); const c = s.options.filter(o => !ans.includes(o.id)); const o = c.find(x => s.notes && s.notes[x.id]) || c[0]; return s.type === 'checkbox' ? [o.id] : o.id; };
+H.fill = async (p, slots, bad) => { for (let i = 0; i < slots.length; i++) await H.pick(p, slots[i], i === bad ? H.wrongOf(slots[i]) : slots[i].answer); };
+H.validate = async p => { await H.click(p, 'Vérifier ma réponse'); await wait(50); };
+H.qlabel = id => { const m = /^l(\d)-q(\d)$/.exec(id); return m ? `Q${m[1]}.${m[2]}` : id; };
+H.optText = (slot, id) => { const o = slot.options.find(x => x.id === id); return (o.label ? o.label + ' ' : '') + o.text; };
+H.short = s => s.length > 72 ? s.slice(0, 69) + '…' : s;
+H.describe = (slots, bad) => slots.map((s, i) => { const v = i === bad ? H.wrongOf(s) : s.answer; if (s.type === 'checkbox') return `${s.legend} : cocher ${[].concat(v).map(x => H.short(H.optText(s, x))).join(' + ')}`; if (s.type === 'select') return `${H.short(s.legend)} → choisir dans la liste « ${H.short(H.optText(s, v))} »`; return `${s.legend} : choisir « ${H.short(H.optText(s, v))} »`; });
+H.tabTo = async (p, pred, max = 40) => { for (let i = 0; i < max; i++) { if (await p.evaluate(pred)) return true; await p.keyboard.press('Tab'); await wait(15); } return false; };
+H.routes = () => { const r = ['', '#/lecon/1', '#/lecon/2', '#/lecon/3', '#/sauvegarde']; H.DATA.forEach(L => L.steps.forEach(S => r.push(`#/lecon/${L.id}/etape/${S.id}`))); return r; };
+module.exports = H;
